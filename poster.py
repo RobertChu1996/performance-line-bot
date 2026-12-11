@@ -1,24 +1,26 @@
 import os
-from PIL import Image, ImageDraw, ImageFont
+import re
+import time
+import secrets
 from datetime import datetime
+from PIL import Image, ImageDraw, ImageFont
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-TEMPLATE_PATH = os.path.join(BASE_DIR, "template.png")
-PHOTOS_DIR = os.path.join(BASE_DIR, "photos")
+TEMPLATE_PATH = os.path.join(BASE_DIR, "template_king.jpg")
 OUTPUT_DIR = os.path.join(BASE_DIR, "static", "posters")
 
-# Pixel positions for 706x1000 template — adjust if layout shifts
-DATE_POS        = (353, 95)    # date text center
-TITLE_HEAD_POS  = (353, 160)   # "本日業績王" center
-CIRCLE_CENTER   = (344, 477)   # headshot circle center (measured)
-CIRCLE_RADIUS   = 188          # slightly larger than template radius 185
-NAME_POS        = (353, 715)   # ribbon center
-TITLE_POS       = (353, 800)   # job title center
+# Pixel positions for the 1447x1087 template — adjust if the artwork changes
+CENTER_X   = 723
+ROW_Y      = (620, 724, 828)   # 姓名 / 險種 / FYP
+MAX_WIDTH  = 880               # 超過就自動縮字，確保險種排在同一行
+FONT_SIZE  = 92
+MIN_SIZE   = 40
 
-DATE_COLOR  = "#FFD700"
-NAME_COLOR  = "#FFD700"
-TITLE_COLOR = "#FFFFFF"
-STROKE_COLOR = "#000000"
+TEXT_COLOR   = (120, 62, 22)   # 配合標題「本日業績王」的咖啡色
+STROKE_COLOR = (255, 255, 255)
+STROKE_WIDTH = 6
+
+KEEP_SECONDS = 24 * 60 * 60    # 舊海報保留一天
 
 
 def get_font(size: int) -> ImageFont.FreeTypeFont:
@@ -37,68 +39,71 @@ def get_font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default()
 
 
-def draw_centered(draw, text, center, font, color, stroke=2):
-    x, y = center
+def fit_font(draw, text: str, max_width: int) -> ImageFont.FreeTypeFont:
+    """從預設字級往下縮，直到這行塞得進 max_width。"""
+    size = FONT_SIZE
+    while size > MIN_SIZE:
+        font = get_font(size)
+        bb = draw.textbbox((0, 0), text, font=font)
+        if bb[2] - bb[0] <= max_width:
+            return font
+        size -= 2
+    return get_font(MIN_SIZE)
+
+
+def draw_centered(draw, text: str, center_y: int):
+    font = fit_font(draw, text, MAX_WIDTH)
     bb = draw.textbbox((0, 0), text, font=font)
-    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    x = CENTER_X - (bb[2] - bb[0]) / 2 - bb[0]
+    y = center_y - (bb[3] - bb[1]) / 2 - bb[1]
     draw.text(
-        (x - tw // 2, y - th // 2),
-        text,
-        font=font,
-        fill=color,
-        stroke_width=stroke,
-        stroke_fill=STROKE_COLOR,
+        (x, y), text, font=font, fill=TEXT_COLOR,
+        stroke_width=STROKE_WIDTH, stroke_fill=STROKE_COLOR,
     )
 
 
-def find_photo_and_title(name: str):
-    """Find photo file starting with name, extract title from filename."""
-    for fname in os.listdir(PHOTOS_DIR):
-        stem, ext = os.path.splitext(fname)
-        if ext.lower() not in (".jpg", ".jpeg", ".png"):
-            continue
-        if stem.startswith(name):
-            title = stem[len(name):]  # everything after the name = title
-            return os.path.join(PHOTOS_DIR, fname), title or ""
-    return None, None
+def fmt_amount(raw) -> str:
+    """'14280' / '14,280' / '14280元' → '14,280'；小數點保留。"""
+    s = str(raw).strip()
+    cleaned = re.sub(r"[^\d.]", "", s)
+    if not cleaned:
+        return s
+    try:
+        num = float(cleaned)
+    except ValueError:
+        return s
+    if num == int(num):
+        return f"{int(num):,}"
+    return f"{num:,.2f}"
 
 
-def generate_poster(name: str, title: str = "", date_str: str = None):
-    if date_str is None:
-        date_str = datetime.now().strftime("%Y.%m.%d")
+def _prune_old_posters():
+    now = time.time()
+    try:
+        for fname in os.listdir(OUTPUT_DIR):
+            if not fname.startswith("king_"):   # 別碰 .gitkeep 之類的檔案
+                continue
+            path = os.path.join(OUTPUT_DIR, fname)
+            if os.path.isfile(path) and now - os.path.getmtime(path) > KEEP_SECONDS:
+                os.remove(path)
+    except Exception:
+        pass
 
+
+def generate_king_poster(name: str, products: str, fyp: str):
+    """產出本日業績王海報，回傳檔案路徑。"""
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    _prune_old_posters()
 
-    template = Image.open(TEMPLATE_PATH).convert("RGBA")
+    img = Image.open(TEMPLATE_PATH).convert("RGB")
+    draw = ImageDraw.Draw(img)
 
-    # Find photo; title from filename overrides if not manually specified
-    photo_path, file_title = find_photo_and_title(name)
-    if photo_path is None:
-        return None, None
-    if not title:
-        title = file_title
+    draw_centered(draw, name,                        ROW_Y[0])
+    draw_centered(draw, products,                    ROW_Y[1])
+    draw_centered(draw, f"FYP：{fmt_amount(fyp)}",   ROW_Y[2])
 
-    return_title = title  # for app.py to use in announcement text
-
-    from PIL import ImageOps
-    # Center-crop to square, resize to fill circle
-    r = CIRCLE_RADIUS
-    raw = Image.open(photo_path).convert("RGB")
-    photo = ImageOps.fit(raw, (r * 2, r * 2), Image.LANCZOS).convert("RGBA")
-    mask = Image.new("L", (r * 2, r * 2), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, r * 2, r * 2), fill=255)
-    photo.putalpha(mask)
-
-    cx, cy = CIRCLE_CENTER
-    template.paste(photo, (cx - r, cy - r), photo)
-
-    # Draw text
-    draw = ImageDraw.Draw(template)
-    draw_centered(draw, date_str,    DATE_POS,       get_font(52), DATE_COLOR)
-    draw_centered(draw, "本日業績王", TITLE_HEAD_POS, get_font(58), DATE_COLOR)
-    draw_centered(draw, name,        NAME_POS,       get_font(62), NAME_COLOR)
-    draw_centered(draw, title,       TITLE_POS,      get_font(48), TITLE_COLOR)
-
-    out = os.path.join(OUTPUT_DIR, f"winner_{date_str.replace('.', '')}.png")
-    template.convert("RGB").save(out)
-    return out, return_title
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"king_{stamp}_{secrets.token_hex(3)}.jpg"
+    path = os.path.join(OUTPUT_DIR, filename)
+    img.save(path, quality=92, optimize=True)
+    return path

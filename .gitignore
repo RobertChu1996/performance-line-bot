@@ -1,4 +1,5 @@
 .env
-static/posters/*.png
+static/posters/*
+!static/posters/.gitkeep
 __pycache__/
 *.pyc

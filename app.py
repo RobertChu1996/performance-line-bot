@@ -1,19 +1,15 @@
 import os
 import re
-import json
-import base64
-import anthropic
-from datetime import datetime, timedelta
 from flask import Flask, request, abort, send_from_directory
 from linebot.v3 import WebhookHandler
 from linebot.v3.messaging import (
-    Configuration, ApiClient, MessagingApi, MessagingApiBlob,
-    ReplyMessageRequest, PushMessageRequest,
+    Configuration, ApiClient, MessagingApi,
+    ReplyMessageRequest,
     TextMessage, ImageMessage,
 )
-from linebot.v3.webhooks import MessageEvent, TextMessageContent, ImageMessageContent
+from linebot.v3.webhooks import MessageEvent, TextMessageContent
 from linebot.v3.exceptions import InvalidSignatureError
-from poster import generate_poster
+from poster import generate_king_poster
 
 app = Flask(__name__)
 
@@ -24,21 +20,11 @@ configuration_a = Configuration(access_token=os.environ["LINE_CHANNEL_ACCESS_TOK
 # Bot B：業績王公告群組
 handler_b        = WebhookHandler(os.environ["LINE_CHANNEL_SECRET_B"])
 configuration_b  = Configuration(access_token=os.environ["LINE_CHANNEL_ACCESS_TOKEN_B"])
-configuration_b_push = Configuration(access_token=os.environ.get("LINE_CHANNEL_ACCESS_TOKEN_B_PUSH") or os.environ["LINE_CHANNEL_ACCESS_TOKEN_B"])
-GROUP_ID_B       = os.environ.get("LINE_GROUP_ID_B", "")
 
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 
-WINNER_SUBSTITUTES = {
-    "方駿威": "林倢伃",
-    "王馨婕": "邱耀欽",
-}
-
 # Bot A state: group_id -> 最新統計表文字
 state: dict[str, str] = {}
-
-# Bot B state: 待結算的報表圖片（base64）
-pending_reports: list[str] = []
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -224,11 +210,28 @@ def callback_b():
     return "OK"
 
 
-@handler_b.add(MessageEvent, message=ImageMessageContent)
-def on_image_b(event):
-    with ApiClient(configuration_b) as api:
-        content = MessagingApiBlob(api).get_message_content(event.message.id)
-    pending_reports.append(base64.b64encode(content).decode())
+# 助理貼的固定格式：
+#   業績王：
+#   姓名 : 洪文彬
+#   險種 : EALHA
+#   FYP :  14,280
+#   FYC :  7,140      ← 讀進來但不印在海報上
+KING_HEADER = re.compile(r"^\s*業績王\s*[:：]\s*$")
+KING_FIELD  = re.compile(r"^\s*(姓名|險種|FYP|FYC)\s*[:：]\s*(.+?)\s*$", re.IGNORECASE)
+
+
+def parse_king(text: str):
+    """符合格式回傳 dict，不符合回傳 None（不是給這支 bot 的訊息就安靜略過）。"""
+    lines = text.strip().splitlines()
+    if not lines or not KING_HEADER.match(lines[0]):
+        return None
+
+    fields = {}
+    for line in lines[1:]:
+        m = KING_FIELD.match(line)
+        if m:
+            fields[m.group(1).upper()] = m.group(2).strip()
+    return fields
 
 
 @handler_b.add(MessageEvent, message=TextMessageContent)
@@ -246,109 +249,38 @@ def on_message_b(event):
         rep(f"Group ID: {gid}")
         return
 
-    if text == "結算":
-        if not pending_reports:
-            rep("❌ 尚未收到任何報表，請先傳報表照片")
-            return
-
-        client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
-        content = []
-        for img_b64 in pending_reports:
-            content.append({
-                "type": "image",
-                "source": {"type": "base64", "media_type": "image/jpeg", "data": img_b64},
-            })
-
-        members = []
-        for fname in os.listdir("photos"):
-            stem, ext = os.path.splitext(fname)
-            if ext.lower() in (".jpg", ".jpeg", ".png") and stem:
-                name_only = re.match(r'[\u4e00-\u9fff]+', stem)
-                if name_only:
-                    members.append(name_only.group(0))
-
-        content.append({
-            "type": "text",
-            "text": (
-                f"這些是三商美邦業績受理日報表。"
-                f"每位業務員底下有「業務員小計」區塊，可能有多行（TWD、USD 等幣別分開列），"
-                f"最後一行（無幣別標示）是該業務員所有幣別換算台幣後的台幣FYC總計（最右欄數字）。"
-                f"注意：「通訊處合計」是整個部門的加總，不是個人數字，請忽略。"
-                f"請列出每位業務員姓名與其台幣FYC合計，以純 JSON 格式回傳，例如：{{\"古銘森\": 23284, \"李采穎\": 56566}}"
-                f"姓名請從以下名單中選出最符合的：{'、'.join(members)}。"
-                f"只輸出 JSON，不要其他文字。"
-            ),
-        })
-
-        try:
-            response = client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=300,
-                messages=[{"role": "user", "content": content}],
-            )
-            raw = response.content[0].text.strip()
-            start = raw.find('{')
-            if start == -1:
-                raise ValueError(f"無法解析回傳內容：{raw}")
-            fyc_map, _ = json.JSONDecoder().raw_decode(raw[start:])
-            winner_name = max(fyc_map, key=fyc_map.get)
-            for key, val in WINNER_SUBSTITUTES.items():
-                if winner_name.startswith(key):
-                    winner_name = val
-                    break
-            print(f"[FYC結果] {fyc_map} → 業績王：{winner_name}", flush=True)
-        except Exception as e:
-            rep(f"❌ 讀取報表失敗：{e}")
-            return
-        finally:
-            pending_reports.clear()
-
-        rep(f"✅ 業績王：{winner_name}\n請在群組輸入：#業績王 {winner_name}")
+    fields = parse_king(text)
+    if fields is None:
         return
 
-    m = re.match(r"#業績王\s+(\S+)(?:\s+(\d{4}\.\d{2}\.\d{2}))?", text)
-    if m:
-        _announce(event, m.group(1), m.group(2))
-
-
-def _announce(event, name: str, date_str: str = None):
-    if date_str is None:
-        date_str = datetime.now().strftime("%Y.%m.%d")
+    missing = [k for k in ("姓名", "險種", "FYP") if not fields.get(k)]
+    if missing:
+        rep(
+            "⚠️ 格式不完整，缺少：" + "、".join(missing) + "\n\n"
+            "請照這個格式貼：\n"
+            "業績王：\n姓名 : 洪文彬\n險種 : EALHA\nFYP : 14,280"
+        )
+        return
 
     try:
-        d = datetime.strptime(date_str, "%Y.%m.%d")
-        date_display = f"{d.month}/{d.day}"
-        next_workday = d + timedelta(days=1)
-        while next_workday.weekday() >= 5:
-            next_workday += timedelta(days=1)
-        next_day = f"{next_workday.month}/{next_workday.day}"
-    except Exception:
-        date_display, next_day = date_str, "下一個工作日"
-
-    poster_path, title = generate_poster(name, date_str=date_str)
-    if poster_path is None:
-        send_reply(configuration_b, event.reply_token,
-                   f"❌ 找不到 {name} 的照片\n請將照片命名為「{name}職位.jpg」\n例：{name}業務主任.jpg")
+        poster_path = generate_king_poster(
+            name=fields["姓名"],
+            products=fields["險種"],
+            fyp=fields["FYP"],
+        )
+    except Exception as e:
+        print(f"[海報產生失敗] {e}", flush=True)
+        rep(f"❌ 海報產生失敗：{e}")
         return
 
-    filename = os.path.basename(poster_path)
-    image_url = f"{BASE_URL}/static/posters/{filename}"
-    announcement = (
-        f"恭喜{date_display}業績王\n"
-        f"「{name} {title}」\n"
-        f"請 {name} 於{next_day}晨會上台分享唷～\n"
-        f"🇫🇷迎戰北法🇫🇷\n"
-        f"Go!!Go!!Go🎉🎉🎉"
-    )
+    image_url = f"{BASE_URL}/static/posters/{os.path.basename(poster_path)}"
+    print(f"[業績王] {fields['姓名']} / {fields['險種']} / {fields['FYP']} → {image_url}", flush=True)
 
     with ApiClient(configuration_b) as api:
         MessagingApi(api).reply_message(
             ReplyMessageRequest(
                 reply_token=event.reply_token,
-                messages=[
-                    TextMessage(text=announcement),
-                    ImageMessage(original_content_url=image_url, preview_image_url=image_url),
-                ],
+                messages=[ImageMessage(original_content_url=image_url, preview_image_url=image_url)],
             )
         )
 
